@@ -3,15 +3,46 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, cast
+from urllib.parse import unquote
 
 import httpx
 
 from .auth import TokenManager
-from .errors import ZetkinHTTPError, ZetkinTransportError
+from .errors import ZetkinConfigError, ZetkinHTTPError, ZetkinTransportError
 from .models import ApiResult, JsonValue
 
 Params = Mapping[str, str | int | float | bool | None]
+
+
+@dataclass(frozen=True)
+class NameWhitespacePatch:
+    """Authorize only removing excess whitespace from one contact's names."""
+
+    org_id: int
+    person_id: int
+    before: tuple[tuple[str, str], ...]
+
+    def payload(self) -> dict[str, str]:
+        if (
+            type(self.org_id) is not int
+            or self.org_id <= 0
+            or type(self.person_id) is not int
+            or self.person_id <= 0
+            or not self.before
+            or len(dict(self.before)) != len(self.before)
+        ):
+            raise ValueError("Invalid name whitespace patch")
+        result = {}
+        for field, value in self.before:
+            if field not in {"first_name", "last_name"} or type(value) is not str:
+                raise ValueError("Only contact name whitespace can be changed")
+            cleaned = " ".join(value.split())
+            if not cleaned or cleaned == value:
+                raise ValueError("A patch must remove excess name whitespace")
+            result[field] = cleaned
+        return result
 
 
 class Transport:
@@ -22,11 +53,21 @@ class Transport:
         *,
         timeout: float = 30,
         client: httpx.Client | None = None,
+        session_cookie: str | None = None,
+        session_merge_org_id: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token_manager = token_manager
+        self.browser_session = bool(session_cookie)
+        self.session_merge_org_id = session_merge_org_id
+        self.name_whitespace_patch: NameWhitespacePatch | None = None
+        _validate_session_cookie(self.base_url, session_cookie)
         self._owns_client = client is None
         self.client = client or httpx.Client(timeout=timeout, follow_redirects=False)
+        if session_cookie:
+            self.client.cookies.set(
+                "zsid", session_cookie, domain="app.zetkin.org", path="/"
+            )
 
     def close(self) -> None:
         if self._owns_client:
@@ -45,9 +86,22 @@ class Transport:
         files: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> ApiResult[JsonValue | bytes]:
-        url = _build_url(self.base_url, version, path)
+        _check_read_only(
+            method,
+            self.browser_session,
+            version,
+            path,
+            json,
+            self.session_merge_org_id,
+            self.name_whitespace_patch,
+            data is not None or content is not None or files is not None,
+        )
+        url = build_resource_url(
+            self.base_url, version, path, session=self.browser_session
+        )
         request_headers = _safe_headers(headers)
-        _authorize(request_headers, self.token_manager)
+        if not self.browser_session:
+            _authorize(request_headers, self.token_manager)
         try:
             response = self.client.request(
                 method.upper(),
@@ -58,8 +112,11 @@ class Transport:
                 content=content,
                 files=files,
                 headers=request_headers,
+                follow_redirects=False,
             )
-            if _should_refresh(response, self.token_manager):
+            if not self.browser_session and _should_refresh(
+                response, self.token_manager
+            ):
                 access_token = self.token_manager.refresh_sync(self.client)  # type: ignore[union-attr]
                 request_headers["Authorization"] = f"Bearer {access_token}"
                 response = self.client.request(
@@ -85,13 +142,23 @@ class AsyncTransport:
         *,
         timeout: float = 30,
         client: httpx.AsyncClient | None = None,
+        session_cookie: str | None = None,
+        session_merge_org_id: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token_manager = token_manager
+        self.browser_session = bool(session_cookie)
+        self.session_merge_org_id = session_merge_org_id
+        self.name_whitespace_patch: NameWhitespacePatch | None = None
+        _validate_session_cookie(self.base_url, session_cookie)
         self._owns_client = client is None
         self.client = client or httpx.AsyncClient(
             timeout=timeout, follow_redirects=False
         )
+        if session_cookie:
+            self.client.cookies.set(
+                "zsid", session_cookie, domain="app.zetkin.org", path="/"
+            )
 
     async def close(self) -> None:
         if self._owns_client:
@@ -110,9 +177,22 @@ class AsyncTransport:
         files: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> ApiResult[JsonValue | bytes]:
-        url = _build_url(self.base_url, version, path)
+        _check_read_only(
+            method,
+            self.browser_session,
+            version,
+            path,
+            json,
+            self.session_merge_org_id,
+            self.name_whitespace_patch,
+            data is not None or content is not None or files is not None,
+        )
+        url = build_resource_url(
+            self.base_url, version, path, session=self.browser_session
+        )
         request_headers = _safe_headers(headers)
-        _authorize(request_headers, self.token_manager)
+        if not self.browser_session:
+            _authorize(request_headers, self.token_manager)
         try:
             response = await self.client.request(
                 method.upper(),
@@ -123,8 +203,11 @@ class AsyncTransport:
                 content=content,
                 files=files,
                 headers=request_headers,
+                follow_redirects=False,
             )
-            if _should_refresh(response, self.token_manager):
+            if not self.browser_session and _should_refresh(
+                response, self.token_manager
+            ):
                 access_token = await self.token_manager.refresh_async(self.client)  # type: ignore[union-attr]
                 request_headers["Authorization"] = f"Bearer {access_token}"
                 response = await self.client.request(
@@ -142,7 +225,74 @@ class AsyncTransport:
         return _parse_response(response)
 
 
-def _build_url(base_url: str, version: int, path: str) -> str:
+def _validate_session_cookie(base_url: str, cookie: str | None) -> None:
+    if cookie is None:
+        return
+    if not cookie or any(char in cookie for char in "\r\n;\t "):
+        raise ZetkinConfigError(
+            "Supply only the zsid cookie value, without other cookies"
+        )
+    if base_url != "https://api.zetk.in":
+        raise ZetkinConfigError(
+            "Browser sessions support only the production Zetkin API; "
+            "unset ZETKIN_BASE_URL or select a production profile"
+        )
+
+
+def _check_read_only(
+    method: str,
+    session: bool,
+    version: int,
+    path: str,
+    payload: JsonValue,
+    merge_org_id: int | None,
+    name_patch: NameWhitespacePatch | None = None,
+    other_body: bool = False,
+) -> None:
+    # Explicit opt-in is limited to one organization's native person merge.
+    # Ordinary requests, updates, and deletes retain the read-only default.
+    if session and other_body and method.upper() not in {"GET", "HEAD"}:
+        raise ValueError("Browser session access is read-only for non-JSON writes")
+    if (
+        session
+        and name_patch is not None
+        and method.upper() == "PATCH"
+        and version == 1
+        and path == f"/orgs/{name_patch.org_id}/people/{name_patch.person_id}"
+        and payload == name_patch.payload()
+    ):
+        return
+    override = payload.get("override") if isinstance(payload, dict) else None
+    if (
+        session
+        and type(merge_org_id) is int
+        and merge_org_id > 0
+        and method.upper() == "POST"
+        and version == 1
+        and path == f"/orgs/{merge_org_id}/merges"
+        and isinstance(payload, dict)
+        and set(payload) == {"objects", "override", "type"}
+        and payload.get("type") == "person"
+        and isinstance(override, dict)
+        and not {"id", "is_user"}.intersection(override)
+    ):
+        objects = payload.get("objects")
+        if (
+            isinstance(objects, list)
+            and len(objects) >= 2
+            and all(type(item) is int and item > 0 for item in objects)
+            and len(set(objects)) == len(objects)
+        ):
+            return
+    if session and method.upper() not in {"GET", "HEAD"}:
+        raise ValueError(
+            "Browser session access is read-only; only GET and HEAD are allowed"
+        )
+
+
+def build_resource_url(
+    base_url: str, version: int, path: str, *, session: bool = False
+) -> str:
     if version not in {1, 2}:
         raise ValueError("API version must be 1 or 2")
     clean = path.strip()
@@ -151,12 +301,24 @@ def _build_url(base_url: str, version: int, path: str) -> str:
     clean = clean.lstrip("/")
     if clean.startswith(("v1/", "v2/")):
         raise ValueError("Pass an unversioned resource path")
+    if session:
+        decoded = clean
+        while unquote(decoded) != decoded:
+            decoded = unquote(decoded)
+        if any(
+            part in {".", ".."} for part in decoded.replace("\\", "/").split("/")
+        ) or any(char in decoded for char in "?#\\"):
+            raise ValueError(
+                "Use a resource path without traversal or query; use --param"
+            )
+        prefix = "api" if version == 1 else "api2"
+        return f"https://app.zetkin.org/{prefix}/{clean}"
     return f"{base_url}/v{version}/{clean}"
 
 
 def _safe_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
     output = {"Accept": "application/json"}
-    blocked = {"authorization", "host", "content-length"}
+    blocked = {"authorization", "host", "content-length", "cookie"}
     for key, value in (headers or {}).items():
         if key.lower() in blocked:
             raise ValueError(f"Header {key!r} is managed by the SDK")
@@ -190,7 +352,10 @@ def _should_refresh(response: httpx.Response, manager: TokenManager | None) -> b
 
 
 def _parse_response(response: httpx.Response) -> ApiResult[JsonValue | bytes]:
-    headers = dict(response.headers)
+    headers = {
+        key: value for key, value in response.headers.items() if key != "set-cookie"
+    }
+    body: JsonValue | bytes = response.content
     if response.status_code == 204:
         payload: JsonValue | bytes = None
         meta = None
@@ -210,7 +375,7 @@ def _parse_response(response: httpx.Response) -> ApiResult[JsonValue | bytes]:
         payload = response.content
         meta = None
     if response.is_error:
-        message = _error_message(payload)
+        message = _error_message(body)
         raise ZetkinHTTPError(
             response.status_code,
             message,

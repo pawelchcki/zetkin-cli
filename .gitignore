@@ -12,3 +12,11 @@ build/
 dist/
 *.egg-info/
 
+# Local credentials and private exports/journals
+.env.*
+!.env.example
+backup/
+zetkin-[0-9]*-*/
+merge-[0-9]*/
+batch-[0-9]*/
+names-[0-9]*/

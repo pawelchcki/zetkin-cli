@@ -104,3 +104,17 @@ async def test_async_clients_expose_v1_and_v2_services() -> None:
 
     assert user.first_name == "Clara"
     assert areas.items == []
+
+
+@pytest.mark.parametrize("resource", ["areas", "area_assignments", "locations"])
+def test_v2_list_defaults_to_first_page(resource: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v2/orgs/1/{resource}"
+        assert request.url.params["page"] == "1"
+        return httpx.Response(200, json={"data": []})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        ZetkinClient(access_token="token", http_client=http) as client,
+    ):
+        assert getattr(client.v2, resource).list(1).items == []

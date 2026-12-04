@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sys
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -21,10 +23,14 @@ from .auth import (
     OAuthFlow,
     token_debug_summary,
 )
+from .backup import BackupExporter, verify_backup
 from .client import ZetkinClient
 from .config import ConfigStore, Profile
 from .errors import ZetkinAuthError, ZetkinConfigError, ZetkinError, ZetkinHTTPError
+from .formatting import run_name_cleanup
+from .merging import run_batch_merge, run_merge
 from .models import ApiResult, JsonValue, Page, PersonCreate
+from .quality import audit_quality
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -41,6 +47,9 @@ event_app = typer.Typer(no_args_is_help=True, help="Events/actions.")
 survey_app = typer.Typer(no_args_is_help=True, help="Surveys.")
 area_app = typer.Typer(no_args_is_help=True, help="API v2 areas.")
 canvass_app = typer.Typer(no_args_is_help=True, help="API v2 canvassing.")
+backup_app = typer.Typer(
+    no_args_is_help=True, help="Read-only backups and checksum verification."
+)
 
 for name, subapp in (
     ("profile", profile_app),
@@ -54,11 +63,39 @@ for name, subapp in (
     ("survey", survey_app),
     ("area", area_app),
     ("canvass", canvass_app),
+    ("backup", backup_app),
 ):
     app.add_typer(subapp, name=name)
 
 console = Console()
 error_console = Console(stderr=True)
+
+
+@backup_app.command("people")
+def backup_people(
+    ctx: typer.Context,
+    org_id: int,
+    destination: Path = typer.Option(Path("../backup"), "--destination", "-d"),
+    concurrency: int = typer.Option(6, "--concurrency", min=1, max=16),
+    resume: Path | None = typer.Option(
+        None, "--resume", help="Resume an interrupted snapshot."
+    ),
+) -> None:
+    exporter = BackupExporter(
+        org_id,
+        destination,
+        profile=_state(ctx).profile,
+        concurrency=concurrency,
+        progress=lambda message: error_console.print(message),
+        resume=resume,
+    )
+    path = asyncio.run(exporter.run())
+    _render(ctx, {"snapshot": str(path), "gaps": len(exporter.gaps), "verified": True})
+
+
+@backup_app.command("verify")
+def backup_verify(ctx: typer.Context, snapshot: Path) -> None:
+    _render(ctx, {"snapshot": str(snapshot), "verified_files": verify_backup(snapshot)})
 
 
 @dataclass(slots=True)
@@ -235,7 +272,17 @@ def profile_default(name: str) -> None:
     console.print(f"Default profile is now {name!r}")
 
 
-@auth_app.command("login")
+@auth_app.command(
+    "login",
+    help=(
+        "Log in through a browser using a Zetkin-registered OAuth client. "
+        "Export ZETKIN_CLIENT_ID and ZETKIN_CLIENT_SECRET, and set "
+        "ZETKIN_REDIRECT_URI to the client's registered callback URL "
+        "(or configure the redirect URI in a profile). "
+        "For read-only browser access, set ZETKIN_SESSION_COOKIE and run "
+        "'zetkin auth status --verify' instead."
+    ),
+)
 def auth_login(
     ctx: typer.Context,
     no_browser: bool = typer.Option(False, "--no-browser"),
@@ -243,9 +290,24 @@ def auth_login(
     timeout: float = typer.Option(180, "--timeout", min=1),
 ) -> None:
     profile = ConfigStore().get(_state(ctx).profile)
-    oauth = OAuthConfig.from_env(
-        base_url=profile.base_url, redirect_uri=profile.redirect_uri
-    )
+    try:
+        oauth = OAuthConfig.from_env(
+            base_url=profile.base_url, redirect_uri=profile.redirect_uri
+        )
+    except ZetkinConfigError as exc:
+        raise ZetkinConfigError(
+            f"{exc}\n\n"
+            "To set up login:\n"
+            "1. Obtain an OAuth client ID and secret from Zetkin Foundation.\n"
+            "2. Export ZETKIN_CLIENT_ID and ZETKIN_CLIENT_SECRET in this shell.\n"
+            "3. Set ZETKIN_REDIRECT_URI to that client's registered callback URL, "
+            "or configure --redirect-uri with 'zetkin profile add'.\n"
+            "4. Run 'zetkin auth login' again.\n\n"
+            "For read-only access without OAuth setup, sign in at "
+            "https://app.zetkin.org/login and set ZETKIN_SESSION_COOKIE to the "
+            "zsid cookie value, then run 'zetkin auth status --verify'.\n\n"
+            "Keep credentials local; do not paste them into chat."
+        ) from None
     flow = OAuthFlow(oauth)
     authorization_url, state = flow.create_authorization()
     redirected: str | None = None
@@ -268,7 +330,11 @@ def auth_status(
     ctx: typer.Context, verify: bool = typer.Option(False, "--verify")
 ) -> None:
     with _client(ctx) as client:
-        summary = token_debug_summary(client.token_manager.token)
+        summary: dict[str, object] = (
+            {"authenticated": True, "auth_method": "browser_session", "read_only": True}
+            if client.browser_session
+            else token_debug_summary(client.token_manager.token)
+        )
         if verify and summary["authenticated"]:
             user = client.v1.current_user()
             summary["user"] = user.model_dump(mode="json")
@@ -277,6 +343,11 @@ def auth_status(
 
 @auth_app.command("logout")
 def auth_logout(ctx: typer.Context) -> None:
+    if os.getenv("ZETKIN_SESSION_COOKIE"):
+        console.print(
+            "Run 'unset ZETKIN_SESSION_COOKIE' to stop using this browser session"
+        )
+        return
     profile = ConfigStore().get(_state(ctx).profile)
     KeyringTokenStore().delete(profile.name)
     console.print(f"Removed stored token for profile {profile.name!r}")
@@ -356,6 +427,34 @@ def people_show(ctx: typer.Context, org_id: int, person_id: int) -> None:
         _render(ctx, client.v1.people.get(org_id, person_id))
 
 
+@people_app.command("audit-quality")
+def people_audit_quality(
+    ctx: typer.Context,
+    org_id: int,
+    state_file: Path = typer.Option(..., "--state"),
+    output_file: Path | None = typer.Option(None, "--output-file"),
+) -> None:
+    """Read a saved organization state and plan contact quality improvements."""
+    state = json.loads(state_file.read_text())
+    report = audit_quality(state, org_id)
+    if output_file is not None:
+        fd = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as file:
+            json.dump(report, file, ensure_ascii=False, indent=2)
+        _render(
+            ctx,
+            {
+                "report": str(output_file),
+                "people_count": report["people_count"],
+                "formatting_patches": report["formatting_patch_count"],
+                "compatible_candidates": len(report["compatible_party_id_candidates"]),
+                "issue_counts": report["issue_counts"],
+            },
+        )
+    else:
+        _render(ctx, report)
+
+
 @people_app.command("create")
 def people_create(
     ctx: typer.Context,
@@ -378,7 +477,12 @@ def people_create(
 
 
 @people_app.command("update")
-def people_update(ctx: typer.Context, org_id: int, person_id: int, data: str) -> None:
+def people_update(
+    ctx: typer.Context,
+    org_id: int,
+    person_id: int,
+    data: str = typer.Option(..., "--data", "-d"),
+) -> None:
     with _client(ctx) as client:
         _render(ctx, client.v1.people.update(org_id, person_id, _object_json(data)))
 
@@ -393,6 +497,113 @@ def people_delete(
     _confirm_delete(yes, f"person {person_id}")
     with _client(ctx) as client:
         client.v1.people.delete(org_id, person_id)
+
+
+@people_app.command("merge")
+def people_merge(
+    ctx: typer.Context,
+    org_id: int,
+    person_ids: list[int] = typer.Argument(...),
+    primary_id: int = typer.Option(..., "--primary-id"),
+    journal_dir: Path = typer.Option(Path("../backup/merges"), "--journal-dir"),
+    backup: Path | None = typer.Option(None, "--backup"),
+    execute: bool = typer.Option(False, "--execute"),
+    compatible_fields: bool = typer.Option(False, "--compatible-fields"),
+    preserve_account: bool = typer.Option(False, "--preserve-account"),
+    preserve_activity: bool = typer.Option(False, "--preserve-activity"),
+    shared_timeline: bool = typer.Option(False, "--shared-timeline"),
+    match_by_contact: bool = typer.Option(False, "--match-by-contact"),
+    contact_match_field: str = typer.Option("email", "--contact-match-field"),
+    same_account_profiles: bool = typer.Option(False, "--same-account-profiles"),
+    reviewed_import_source: bool = typer.Option(False, "--reviewed-import-source"),
+    prefer_primary_fields: list[str] | None = typer.Option(
+        None, "--prefer-primary-field"
+    ),
+) -> None:
+    """Plan one conflict-free pair; --execute performs and verifies one merge."""
+    with ZetkinClient.from_env(
+        profile=_state(ctx).profile,
+        session_merge_org_id=org_id if execute else None,
+    ) as client:
+        _render(
+            ctx,
+            run_merge(
+                client,
+                org_id,
+                person_ids,
+                primary_id,
+                journal_dir,
+                execute=execute,
+                backup=backup,
+                compatible_fields=compatible_fields,
+                preserve_account=preserve_account,
+                preserve_activity=preserve_activity,
+                prefer_primary_fields=tuple(prefer_primary_fields or []),
+                shared_timeline=shared_timeline,
+                match_by_contact=match_by_contact,
+                contact_match_field=contact_match_field,
+                same_account_profiles=same_account_profiles,
+                reviewed_import_source=reviewed_import_source,
+            ),
+        )
+
+
+@people_app.command("merge-batch")
+def people_merge_batch(
+    ctx: typer.Context,
+    org_id: int,
+    candidates_file: Path = typer.Option(..., "--candidates"),
+    journal_dir: Path = typer.Option(Path("../backup/merges"), "--journal-dir"),
+    backup: Path | None = typer.Option(None, "--backup"),
+    execute: bool = typer.Option(False, "--execute"),
+) -> None:
+    """Process reviewed, disjoint pairs sequentially; stop on the first failure."""
+    value = json.loads(candidates_file.read_text())
+    candidates = value.get("candidates") if isinstance(value, dict) else value
+    if not isinstance(candidates, list) or not all(
+        isinstance(candidate, dict) and isinstance(candidate.get("ids"), list)
+        for candidate in candidates
+    ):
+        raise typer.BadParameter("Expected candidates with an 'ids' array")
+    with ZetkinClient.from_env(
+        profile=_state(ctx).profile,
+        session_merge_org_id=org_id if execute else None,
+    ) as client:
+        _render(
+            ctx,
+            run_batch_merge(
+                client,
+                org_id,
+                candidates,
+                journal_dir,
+                execute=execute,
+                backup=backup,
+                progress=lambda message: error_console.print(message),
+            ),
+        )
+
+
+@people_app.command("clean-names")
+def people_clean_names(
+    ctx: typer.Context,
+    org_id: int,
+    journal_dir: Path = typer.Option(Path("../backup/formatting"), "--journal-dir"),
+    backup: Path | None = typer.Option(None, "--backup"),
+    execute: bool = typer.Option(False, "--execute"),
+) -> None:
+    """Plan name whitespace cleanup; --execute journals and verifies each patch."""
+    with _client(ctx) as client:
+        _render(
+            ctx,
+            run_name_cleanup(
+                client,
+                org_id,
+                journal_dir,
+                execute=execute,
+                backup=backup,
+                progress=lambda message: error_console.print(message),
+            ),
+        )
 
 
 @tag_app.command("list")
@@ -530,16 +741,16 @@ def main() -> None:
         app()
     except ZetkinHTTPError as exc:
         error_console.print(str(exc))
-        raise typer.Exit(4) from None
+        raise SystemExit(4) from None
     except (ZetkinAuthError, ZetkinConfigError) as exc:
         error_console.print(str(exc))
-        raise typer.Exit(3) from None
+        raise SystemExit(3) from None
     except ZetkinError as exc:
         error_console.print(str(exc))
-        raise typer.Exit(5) from None
+        raise SystemExit(5) from None
     except (OSError, ValueError) as exc:
         error_console.print(str(exc))
-        raise typer.Exit(2) from None
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":

@@ -78,6 +78,19 @@ def test_transport_maps_api_errors() -> None:
     assert raised.value.request_id == "req-1"
 
 
+def test_transport_keeps_error_message_outside_data_envelope() -> None:
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                422, json={"message": "Page must be at least 1", "data": None}
+            )
+        )
+    ) as http:
+        transport = Transport("https://api.zetk.in", None, client=http)
+        with pytest.raises(ZetkinHTTPError, match="Page must be at least 1"):
+            transport.request("GET", "/orgs/1/areas", version=2)
+
+
 def test_transport_handles_no_content_and_binary() -> None:
     responses = iter(
         [

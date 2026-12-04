@@ -8,7 +8,13 @@ from typing import Any, Self
 
 import httpx
 
-from .auth import KeyringTokenStore, OAuthConfig, TokenManager, TokenStore
+from .auth import (
+    KeyringTokenStore,
+    MemoryTokenStore,
+    OAuthConfig,
+    TokenManager,
+    TokenStore,
+)
 from .config import ConfigStore
 from .models import (
     ApiResult,
@@ -21,7 +27,12 @@ from .models import (
     Tag,
 )
 from .services import AsyncV1Namespace, AsyncV2Namespace, V1Namespace, V2Namespace
-from .transport import AsyncTransport, Params, Transport
+from .transport import (
+    AsyncTransport,
+    NameWhitespacePatch,
+    Params,
+    Transport,
+)
 
 
 def _optional_oauth(base_url: str, redirect_uri: str | None) -> OAuthConfig | None:
@@ -40,17 +51,24 @@ class ZetkinClient:
         base_url: str = "https://api.zetk.in",
         profile: str = "default",
         access_token: str | None = None,
+        session_cookie: str | None = None,
+        session_merge_org_id: int | None = None,
         oauth: OAuthConfig | None = None,
         token_store: TokenStore | None = None,
         timeout: float = 30,
         http_client: httpx.Client | None = None,
     ) -> None:
-        store = token_store or KeyringTokenStore()
+        self.browser_session = bool(session_cookie)
+        store = (
+            MemoryTokenStore()
+            if self.browser_session
+            else token_store or KeyringTokenStore()
+        )
         manager = TokenManager(
             profile,
             store,
-            oauth=oauth,
-            access_token=access_token,
+            oauth=None if self.browser_session else oauth,
+            access_token=None if self.browser_session else access_token,
         )
         self.profile = profile
         self.base_url = base_url.rstrip("/")
@@ -60,6 +78,8 @@ class ZetkinClient:
             manager,
             timeout=timeout,
             client=http_client,
+            session_cookie=session_cookie,
+            session_merge_org_id=session_merge_org_id,
         )
         self.v1 = V1Namespace(self)
         self.v2 = V2Namespace(self)
@@ -73,12 +93,15 @@ class ZetkinClient:
         token_store: TokenStore | None = None,
         timeout: float = 30,
         http_client: httpx.Client | None = None,
+        session_merge_org_id: int | None = None,
     ) -> Self:
         selected = (config_store or ConfigStore()).get(profile)
         return cls(
             base_url=selected.base_url,
             profile=selected.name,
             access_token=os.getenv("ZETKIN_ACCESS_TOKEN"),
+            session_cookie=os.getenv("ZETKIN_SESSION_COOKIE"),
+            session_merge_org_id=session_merge_org_id,
             oauth=_optional_oauth(selected.base_url, selected.redirect_uri),
             token_store=token_store,
             timeout=timeout,
@@ -113,6 +136,22 @@ class ZetkinClient:
     def for_org(self, org_id: int) -> OrganizationClient:
         return OrganizationClient(self, org_id)
 
+    def normalize_person_name(
+        self, org_id: int, person_id: int, before: Mapping[str, str]
+    ) -> ApiResult[JsonValue | bytes]:
+        """Explicitly allow one PATCH that only removes excess name whitespace."""
+        grant = NameWhitespacePatch(org_id, person_id, tuple(sorted(before.items())))
+        payload: JsonValue = dict(grant.payload())
+        if self._transport.name_whitespace_patch is not None:
+            raise ValueError("Another name cleanup authorization is active")
+        self._transport.name_whitespace_patch = grant
+        try:
+            return self.request(
+                "PATCH", f"/orgs/{org_id}/people/{person_id}", json=payload
+            )
+        finally:
+            self._transport.name_whitespace_patch = None
+
     def close(self) -> None:
         self._transport.close()
 
@@ -130,17 +169,24 @@ class AsyncZetkinClient:
         base_url: str = "https://api.zetk.in",
         profile: str = "default",
         access_token: str | None = None,
+        session_cookie: str | None = None,
+        session_merge_org_id: int | None = None,
         oauth: OAuthConfig | None = None,
         token_store: TokenStore | None = None,
         timeout: float = 30,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
-        store = token_store or KeyringTokenStore()
+        self.browser_session = bool(session_cookie)
+        store = (
+            MemoryTokenStore()
+            if self.browser_session
+            else token_store or KeyringTokenStore()
+        )
         manager = TokenManager(
             profile,
             store,
-            oauth=oauth,
-            access_token=access_token,
+            oauth=None if self.browser_session else oauth,
+            access_token=None if self.browser_session else access_token,
         )
         self.profile = profile
         self.base_url = base_url.rstrip("/")
@@ -150,6 +196,8 @@ class AsyncZetkinClient:
             manager,
             timeout=timeout,
             client=http_client,
+            session_cookie=session_cookie,
+            session_merge_org_id=session_merge_org_id,
         )
         self.v1 = AsyncV1Namespace(self)
         self.v2 = AsyncV2Namespace(self)
@@ -163,12 +211,15 @@ class AsyncZetkinClient:
         token_store: TokenStore | None = None,
         timeout: float = 30,
         http_client: httpx.AsyncClient | None = None,
+        session_merge_org_id: int | None = None,
     ) -> Self:
         selected = (config_store or ConfigStore()).get(profile)
         return cls(
             base_url=selected.base_url,
             profile=selected.name,
             access_token=os.getenv("ZETKIN_ACCESS_TOKEN"),
+            session_cookie=os.getenv("ZETKIN_SESSION_COOKIE"),
+            session_merge_org_id=session_merge_org_id,
             oauth=_optional_oauth(selected.base_url, selected.redirect_uri),
             token_store=token_store,
             timeout=timeout,

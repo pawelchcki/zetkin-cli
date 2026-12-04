@@ -26,7 +26,7 @@ class AreasService:
     def __init__(self, client: SyncRequester) -> None:
         self._client = client
 
-    def list(self, org_id: int, *, page: int = 0, size: int = 100) -> Page[Area]:
+    def list(self, org_id: int, *, page: int = 1, size: int = 100) -> Page[Area]:
         return page_data(
             self._client.request(
                 "GET",
@@ -71,7 +71,7 @@ class AreaAssignmentsService:
         self._client = client
 
     def list(
-        self, org_id: int, *, page: int = 0, size: int = 100
+        self, org_id: int, *, page: int = 1, size: int = 100
     ) -> Page[AreaAssignment]:
         return page_data(
             self._client.request(
@@ -262,7 +262,7 @@ class LocationsService:
         self,
         org_id: int,
         *,
-        page: int = 0,
+        page: int = 1,
         size: int = 100,
         location_type: str | None = None,
     ) -> Page[Location]:
@@ -490,7 +490,7 @@ class AsyncV2Service:
 
 
 class AsyncAreasService(AsyncV2Service):
-    async def list(self, org_id: int, *, page: int = 0, size: int = 100) -> Page[Area]:
+    async def list(self, org_id: int, *, page: int = 1, size: int = 100) -> Page[Area]:
         return page_data(
             await self._client.request(
                 "GET",
@@ -538,7 +538,7 @@ class AsyncAreasService(AsyncV2Service):
 
 class AsyncAreaAssignmentsService(AsyncV2Service):
     async def list(
-        self, org_id: int, *, page: int = 0, size: int = 100
+        self, org_id: int, *, page: int = 1, size: int = 100
     ) -> Page[AreaAssignment]:
         return page_data(
             await self._client.request(
@@ -730,7 +730,7 @@ class AsyncLocationsService(AsyncV2Service):
         self,
         org_id: int,
         *,
-        page: int = 0,
+        page: int = 1,
         size: int = 100,
         location_type: str | None = None,
     ) -> Page[Location]:
